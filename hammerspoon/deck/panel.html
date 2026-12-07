@@ -67,6 +67,12 @@ body { background:var(--bg); color:var(--ink); font:13px/1.45 var(--sans); displ
 .nm { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .row.shell .nm, .row.off .nm { color:var(--dim); }
 .meta { color:var(--dim); font:11px var(--mono); flex:none; }
+.phead { padding:6px 16px 4px; font:600 14px var(--mono); color:var(--accent); letter-spacing:.05em; }
+.row.pop.done .nm, .row.pop.gone .nm, .row.pop.off .nm { color:var(--dim); }
+.dot.open { background:var(--need); box-shadow:0 0 0 3px color-mix(in srgb, var(--need) 28%, transparent); }
+.dot.done { background:var(--idle); }
+.dot.failed { background:var(--warn); }
+.dot.gone { border:1.5px dashed var(--dim); }
 .empty { padding:3px 16px 3px 40px; color:var(--dim); font-size:12px; }
 .foot { border-top:1px solid var(--line); padding:7px 16px; color:var(--dim); font:11px var(--mono); display:flex; gap:16px; flex-wrap:wrap; background:var(--panel); }
 .foot b { color:var(--ink); font-weight:600; }
@@ -84,7 +90,7 @@ body { background:var(--bg); color:var(--ink); font:13px/1.45 var(--sans); displ
 </div>
 <div id="sugs"></div>
 <div id="list"></div>
-<div class="foot"><span><b>code</b> enter project</span><span><b>key</b> jump</span><span><b>↑↓ ↵</b> move, go</span><span><b>/</b> search</span><span><b>space</b> next waiting</span><span><b>⌥G</b> move session</span><span><b>⌥R</b> rename project code</span><span><b>esc</b> back</span><span style="margin-left:auto">build 13</span></div>
+<div class="foot"><span><b>code</b> enter project</span><span><b>key</b> jump</span><span><b>↑↓ ↵</b> move, go</span><span><b>/</b> search</span><span><b>space</b> next waiting</span><span><b>⌥G</b> move session</span><span><b>⌥R</b> rename project code</span><span><b>esc</b> back</span><span style="margin-left:auto">build 14</span></div>
 
 <script>
 (function () {
@@ -93,7 +99,7 @@ body { background:var(--bg); color:var(--ink); font:13px/1.45 var(--sans); displ
   var mode = '';                     // '' keys | 'filter' search | 'assign' move prompt | 'rename'
   var buf = '', filter = '', sel = 0, flashTimer = null, flashing = false, renaming = null;
   var collapsed = {}, waitIdx = -1, alignNext = false, holdOffset = null, scrollTopNext = false, assignTarget = null;
-  var sugItems = [], sugIdx = 0;
+  var sugItems = [], sugIdx = 0, touched = false;   // touched: you have moved since the panel opened
   var $ = function (id) { return document.getElementById(id); };
   function send(m) { try { window.webkit.messageHandlers.deck.postMessage(m); } catch (e) { console.log('->lua', JSON.stringify(m)); } }
   function esc(s) { return String(s).replace(/[&<>"]/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]; }); }
@@ -131,6 +137,12 @@ body { background:var(--bg); color:var(--ink); font:13px/1.45 var(--sans); displ
       if (!projects.length) { level = 'home'; proj = null; projects = model.projects; }  // the project went away (renamed, removed)
     }
     if (level === 'project') rows.push({ t: 'head', p: projects[0] });
+    if (level === 'home') {
+      var f = filter.toLowerCase();
+      var pops = (model.popups || []).filter(function (x) { return !f || ('popup ' + x.title + ' ' + x.state).toLowerCase().indexOf(f) !== -1; });
+      if (pops.length) rows.push({ t: 'phead' });
+      pops.forEach(function (x) { rows.push({ t: 'popup', pop: x }); });
+    }
     projects.forEach(function (p) {
       var ms = p.managers.filter(function (m) { return matches(m, p); });
       var ws = p.work.filter(function (w) { return matches(w, p); });
@@ -160,16 +172,17 @@ body { background:var(--bg); color:var(--ink); font:13px/1.45 var(--sans); displ
     }
     return rows;
   }
-  function selectable(r) { return r.t !== 'sect' && r.t !== 'head'; }
+  function selectable(r) { return r.t !== 'sect' && r.t !== 'head' && r.t !== 'phead'; }
   function flatSelectable() { return rowsFor().filter(selectable); }
   function keyOf(r) {
+    if (r.t === 'popup') return 'u:' + r.pop.id;
     if (r.t === 'proj') return 'p:' + r.p.code;
     if (r.t === 'group') return 'g:' + r.p.code + '/' + r.g;
     var ses = r.item.session;
     return 'i:' + r.p.code + ':' + (ses ? (ses.session_id || 'pane' + ses.pane_id) : 'slot:' + r.item.key + r.item.name);
   }
   function firstItemIdx() {
-    var i = flatSelectable().findIndex(function (r) { return r.t === 'item'; });
+    var i = flatSelectable().findIndex(function (r) { return r.t === 'item' || r.t === 'popup'; });
     return i < 0 ? 0 : i;
   }
   // Where the highlight starts. After a search it is the best match: a project that matches comes before its sessions.
@@ -186,7 +199,7 @@ body { background:var(--bg); color:var(--ink); font:13px/1.45 var(--sans); displ
   // ---------- drawing ----------
   function nextLine() {
     var r = flatSelectable()[sel];
-    var who = !r ? '' : r.t === 'proj' ? (r.p.code === '?' ? '' : '<b>↵ enter ' + esc(r.p.code) + '</b> · ') : r.t === 'item' ? '<b>↵ jump to ' + esc(r.item.name) + '</b> · ' : '<b>↵ fold</b> · ';
+    var who = !r ? '' : r.t === 'proj' ? (r.p.code === '?' ? '' : '<b>↵ enter ' + esc(r.p.code) + '</b> · ') : r.t === 'popup' ? (r.pop.pane_id != null ? '<b>↵ go to the popup window</b> · ' : '') : r.t === 'item' ? '<b>↵ jump to ' + esc(r.item.name) + '</b> · ' : '<b>↵ fold</b> · ';
     if (mode === 'assign') return 'moving a session · type a project or project/group · ↑↓ choose · <b>esc</b> cancel';
     if (mode === 'rename') return 'renaming the project code “' + esc(renaming || '') + '” (sessions are renamed in Claude with /rename) · <b>↵</b> save · <b>esc</b> cancel';
     if (mode === 'filter') return 'typing is on · ' + who + '↑↓ choose · <b>esc</b> ' + (level === 'project' ? 'clear filter' : 'cancel search');
@@ -207,6 +220,15 @@ body { background:var(--bg); color:var(--ink); font:13px/1.45 var(--sans); displ
     flashing = true; $('hint').textContent = msg; $('hint').className = 'hint' + (err ? ' err' : '');
     flashTimer = setTimeout(function () { flashing = false; renderBar(); }, 2600);
   }
+  function popupMeta(u) {
+    var age = u.age < 60 ? u.age + 's' : u.age < 3600 ? Math.floor(u.age / 60) + 'm' : Math.floor(u.age / 3600) + 'h';
+    var st = u.state === 'failed' ? 'failed (exit ' + u.exit + ')' : u.state === 'gone' ? 'no result' : u.state;
+    return st + ' · ' + age + (u.pane_id == null ? ' · no window' : '');
+  }
+  function jumpPopup(u) {
+    if (u.pane_id == null) { flash('that popup has no window any more', true); return; }
+    send({ type: 'jump', pane_id: u.pane_id });
+  }
   function render() {
     var rows = rowsFor(), html = '';
     if (!rows.some(selectable)) html += '<div class="empty">Nothing matches. Press esc to clear the search.</div>';
@@ -226,6 +248,12 @@ body { background:var(--bg); color:var(--ink); font:13px/1.45 var(--sans); displ
       } else if (r.t === 'group') {
         var shut = collapsed[r.p.code + '/' + r.g] && !filter;
         html += '<div class="grp' + s + '" data-i="' + si + '"><span class="caret">' + (shut ? '▸' : '▾') + '</span><b>' + esc(r.g || 'ungrouped') + '/</b><span class="ct">' + r.n + (r.n === 1 ? ' session' : ' sessions') + '</span></div>';
+      } else if (r.t === 'phead') {
+        html += '<div class="phead">popups</div>';
+      } else if (r.t === 'popup') {
+        var u = r.pop;
+        html += '<div class="row pop ' + u.state + (u.pane_id == null ? ' off' : '') + s + '" data-i="' + si + '"><span class="dot ' + u.state + '"></span>' +
+          '<span class="nm">' + esc(u.title) + '</span><span class="meta">' + esc(popupMeta(u)) + '</span></div>';
       } else if (r.t === 'sect') {
         html += '<div class="sect">' + r.label + '</div>';
       } else {
@@ -282,6 +310,7 @@ body { background:var(--bg); color:var(--ink); font:13px/1.45 var(--sans); displ
   function act(r) {
     if (!r) return;
     if (r.t === 'item') jump(r.item);
+    else if (r.t === 'popup') jumpPopup(r.pop);
     else if (r.t === 'proj') { if (r.p.code === '?') flash('unsorted sessions have no code. Arrow to one and press ↵.', true); else enterProject(r.p.code); }
     else if (r.t === 'group') toggleGroup(r);
   }
@@ -359,6 +388,7 @@ body { background:var(--bg); color:var(--ink); font:13px/1.45 var(--sans); displ
   // ---------- keys ----------
   function onKey(e) {
     var k = e.key;
+    touched = true;
     dlog('key ' + k + (e.altKey ? ' +alt' : '') + ' code=' + e.code + ' level=' + level + ' mode=' + (mode || '-'));
     if (mode === 'rename') {
       if (k === 'Enter') {
@@ -413,7 +443,8 @@ body { background:var(--bg); color:var(--ink); font:13px/1.45 var(--sans); displ
     }
     if (k === ' ') {
       e.preventDefault();
-      var w = [];
+      var w = (model.popups || []).filter(function (u) { return u.state === 'open' && u.pane_id != null; })
+        .map(function (u) { return { session: u }; });   // open popups come first
       model.projects.forEach(function (p) { p.managers.concat(p.work).forEach(function (it) { if (it.session && it.session.state === 'waiting') w.push(it); }); });
       if (!w.length) { flash('nothing is waiting on you'); return; }
       waitIdx = (waitIdx + 1) % w.length; jump(w[waitIdx]); return;
@@ -446,7 +477,7 @@ body { background:var(--bg); color:var(--ink); font:13px/1.45 var(--sans); displ
   });
   $('list').addEventListener('click', function (e) {
     var el = e.target.closest('[data-i]'); if (!el) return;
-    sel = +el.getAttribute('data-i'); act(flatSelectable()[sel]);
+    touched = true; sel = +el.getAttribute('data-i'); act(flatSelectable()[sel]);
   });
 
   window.deck = {
@@ -454,7 +485,7 @@ body { background:var(--bg); color:var(--ink); font:13px/1.45 var(--sans); displ
       dlog('open() called visibility=' + document.visibilityState); settleScroll();
       requestAnimationFrame(function () { dlog('animation frame ran after open, visibility=' + document.visibilityState); });
       setTimeout(function () { dlog('open+500ms scrollTop=' + Math.round($('list').scrollTop) + ' visibility=' + document.visibilityState); send({ type: 'shot', tag: 'open' }); }, 500);
-      level = 'home'; proj = null; mode = ''; buf = ''; filter = ''; renaming = null; assignTarget = null; flashing = false; sel = 0;
+      level = 'home'; proj = null; mode = ''; buf = ''; filter = ''; renaming = null; assignTarget = null; flashing = false; sel = 0; touched = false;
       $('inp').value = ''; $('inp').placeholder = 'search sessions'; $('bar').classList.remove('typing'); $('sugs').style.display = 'none';
       scrollTopNext = true; render();
     },
@@ -466,6 +497,7 @@ body { background:var(--bg); color:var(--ink); font:13px/1.45 var(--sans); displ
       model = m;
       var rows = flatSelectable();
       if (key) { var i = rows.findIndex(function (x) { return keyOf(x) === key; }); if (i >= 0) sel = i; }
+      if (!touched && level === 'home' && !mode && rows[0] && rows[0].t === 'popup') { sel = 0; off = null; scrollTopNext = true; }
       if (sel >= rows.length) sel = Math.max(0, rows.length - 1);
       holdOffset = off;  // render() puts the selected row back at the same height on screen
       render();

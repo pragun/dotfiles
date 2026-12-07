@@ -135,6 +135,74 @@ def sessions_from(panes):
     return out, detached
 
 
+# Popups are windows opened by adx-servers' operator/popup.sh for things only a human may type.
+# The deck only lists and focuses them. It reads the title, the exit code and the pane, never the log,
+# and must never grow a way to answer one.
+POPUP_DIR = os.environ.get("POPUP_DIR") or os.path.join(HOME, ".cache", "adx-popup")
+POPUP_KEEP = 30 * 60  # how long a closed popup stays listed
+POPUP_CMD = re.compile(r"popup-inner\.sh .*/(\d{8}T\d{6}-\d+)(?: |$)")
+
+
+def popup_ttys():
+    """run id -> tty of the window still running it."""
+    r = subprocess.run(["ps", "-axww", "-o", "tty=,command="], capture_output=True, text=True, timeout=10)
+    res = {}
+    for line in r.stdout.splitlines():
+        tty, _, cmd = line.strip().partition(" ")
+        m = POPUP_CMD.search(cmd)
+        if m and tty not in ("??", "-") and "cli spawn" not in cmd:  # the spawner sits in the caller's pane
+            res[m.group(1)] = "/dev/" + tty
+    return res
+
+
+def read_text(path):
+    try:
+        with open(path, errors="replace") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def popups_from(panes):
+    """Popups with a window still up, plus the ones that ended recently. Newest first."""
+    try:
+        ids = os.listdir(POPUP_DIR)
+    except OSError:
+        return []
+    by_tty = {p["tty_name"]: p for p in panes if p.get("tty_name")}
+    ttys = popup_ttys()
+    now, out = time.time(), []
+    for run_id in sorted(ids, reverse=True):
+        d = os.path.join(POPUP_DIR, run_id)
+        plan = read_text(os.path.join(d, "plan"))
+        if plan is None:
+            continue
+        pane = by_tty.get(ttys.get(run_id))
+        done = read_text(os.path.join(d, "done"))
+        try:
+            started = os.path.getmtime(os.path.join(d, "plan"))
+            ended = os.path.getmtime(os.path.join(d, "done")) if done is not None else None
+        except OSError:
+            continue
+        code = None
+        if done is not None:
+            m = re.search(r"exit=(\d+)", done)
+            code = int(m.group(1)) if m else 1
+            state = "done" if code == 0 else "failed"
+        elif run_id in ttys or now - started < 10:  # just spawned: the process may not be there yet
+            state = "open"
+        else:
+            state = "gone"  # no window and no result
+        if run_id not in ttys and state != "open" and now - (ended or started) > POPUP_KEEP:
+            continue
+        title = next((ln[2:] for ln in plan.splitlines() if ln.startswith("T\t")), run_id)
+        out.append({
+            "id": run_id, "title": title, "state": state, "exit": code, "age": int(now - started),
+            "pane_id": pane["pane_id"] if pane else None,
+        })
+    return out
+
+
 def project_for_path(projects, path):
     best, best_len = None, -1
     for pr in projects:
@@ -152,7 +220,11 @@ def build_model():
     letters = state.setdefault("letters", {})
     pins = state.setdefault("assign", {})  # session_id -> {"project": code, "group": optional}
     by_code = {pr["code"]: pr for pr in projects}
-    sessions, detached = sessions_from(list_panes())
+    panes = list_panes()
+    sessions, detached = sessions_from(panes)
+    popups = popups_from(panes)
+    popup_panes = {p["pane_id"] for p in popups}
+    sessions = [s for s in sessions if not (s["kind"] == "shell" and s["pane_id"] in popup_panes)]
 
     manager_home = {}  # manager name -> projects that declare it
     for pr in projects:
@@ -213,7 +285,8 @@ def build_model():
         if k not in live_ids:
             del letters[k]
     save_json(STATE, state)
-    return {"ts": int(time.time()), "projects": list(nodes.values()), "unsorted": unsorted, "detached": detached}
+    return {"ts": int(time.time()), "projects": list(nodes.values()), "unsorted": unsorted, "detached": detached,
+            "popups": popups}
 
 
 def cmd_model():
