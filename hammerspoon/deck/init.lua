@@ -32,7 +32,7 @@ local function plog(msg)
   if f then f:write(msg, "\n"); f:close() end
 end
 
-local LUA_REV = 2
+local LUA_REV = 3
 plog(os.date("%H:%M:%S") .. " === deck module loaded (lua rev " .. LUA_REV .. ")")
 
 local shotN = 0
@@ -129,6 +129,13 @@ local function handle(body)
     if app then app:activate() end
     deck({ "jump", string.format("%d", body.pane_id) }, function(code, out)
       if code ~= 0 then hs.alert.show("deck: jump failed\n" .. tostring(out)) end
+    end)
+  elseif body.type == "resume" then
+    hide()
+    local app = hs.application.get(WEZ_BUNDLE)
+    if app then app:activate() end
+    deck({ "resume", body.session_id }, function(code, out)
+      if code ~= 0 then hs.alert.show("deck: resume failed\n" .. tostring(out)) end
     end)
   elseif body.type == "shot" then
     shot(body.tag)

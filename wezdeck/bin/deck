@@ -4,12 +4,14 @@
 Subcommands (all print one JSON object, exit 0 on success):
   model                    merge the registry with `wezterm cli list` into the tree the panel draws
   jump <pane_id>           ask WezTerm to bring that pane's tab and window to the front
+  resume <session_id>      reopen a closed session in a tab beside its project's other sessions
   rename <old> <new>       change a project's code in the registry
   assign <session_id> <code[/group]|->   pin a session to a project (and group), or '-' to unpin
 
 Stdlib only and Python 3.9 compatible (Hammerspoon runs it with /usr/bin/python3).
 """
 import base64
+import glob
 import json
 import os
 import re
@@ -139,7 +141,6 @@ def sessions_from(panes):
 # The deck only lists and focuses them. It reads the title, the exit code and the pane, never the log,
 # and must never grow a way to answer one.
 POPUP_DIR = os.environ.get("POPUP_DIR") or os.path.join(HOME, ".cache", "adx-popup")
-POPUP_KEEP = 30 * 60  # how long a closed popup stays listed
 POPUP_CMD = re.compile(r"popup-inner\.sh .*/(\d{8}T\d{6}-\d+)(?: |$)")
 
 
@@ -164,7 +165,7 @@ def read_text(path):
 
 
 def popups_from(panes):
-    """Popups with a window still up, plus the ones that ended recently. Newest first."""
+    """Popups whose window is still up. Newest first."""
     try:
         ids = os.listdir(POPUP_DIR)
     except OSError:
@@ -181,7 +182,6 @@ def popups_from(panes):
         done = read_text(os.path.join(d, "done"))
         try:
             started = os.path.getmtime(os.path.join(d, "plan"))
-            ended = os.path.getmtime(os.path.join(d, "done")) if done is not None else None
         except OSError:
             continue
         code = None
@@ -192,14 +192,84 @@ def popups_from(panes):
         elif run_id in ttys or now - started < 10:  # just spawned: the process may not be there yet
             state = "open"
         else:
-            state = "gone"  # no window and no result
-        if run_id not in ttys and state != "open" and now - (ended or started) > POPUP_KEEP:
-            continue
+            continue  # no window and no result
+        if run_id not in ttys and done is not None:
+            continue  # finished and closed
         title = next((ln[2:] for ln in plan.splitlines() if ln.startswith("T\t")), run_id)
         out.append({
             "id": run_id, "title": title, "state": state, "exit": code, "age": int(now - started),
             "pane_id": pane["pane_id"] if pane else None,
         })
+    return out
+
+
+HISTORY = os.path.join(CFG, "history.json")  # cache: transcript path -> what we read from it
+TRANSCRIPTS = os.path.join(HOME, ".claude", "projects")
+
+
+def read_transcript(path):
+    """Name and start folder of a saved session. None if it holds nothing to resume."""
+    titles, cwd, first_cwd = {}, None, None
+    slug = os.path.basename(os.path.dirname(path))
+    fields = {"custom-title": "customTitle", "agent-name": "agentName", "ai-title": "aiTitle"}
+    with open(path, errors="replace") as f:
+        for line in f:
+            if not ((cwd is None and '"cwd"' in line) or '-title"' in line or '"agent-name"' in line):
+                continue
+            try:
+                d = json.loads(line)
+            except ValueError:
+                continue
+            kind = d.get("type")
+            if kind in fields and d.get(fields[kind]):
+                titles[kind] = d[fields[kind]]
+            if cwd is None and d.get("cwd"):
+                first_cwd = first_cwd or d["cwd"]
+                # `claude --resume` only finds a session from the folder its transcript is filed under
+                if re.sub(r"[^A-Za-z0-9]", "-", d["cwd"]) == slug:
+                    cwd = d["cwd"]
+    cwd = cwd or first_cwd
+    if not cwd:
+        return None
+    name = titles.get("custom-title") or titles.get("agent-name") or titles.get("ai-title")
+    return {"name": name or os.path.basename(cwd), "path": cwd}
+
+
+def running_ids():
+    """Every session some process holds, of any kind. These must not be resumed a second time."""
+    ids = set()
+    try:
+        names = os.listdir(SESSIONS_DIR)
+    except OSError:
+        return ids
+    for fn in names:
+        d = load_json(os.path.join(SESSIONS_DIR, fn), None) if fn.endswith(".json") else None
+        if d and d.get("pid") and alive(d["pid"]):
+            ids.add(d.get("sessionId"))
+    return ids
+
+
+def closed_sessions():
+    """Saved sessions that are not running, most recently used first. Only changed files are re-read."""
+    old, new, out = load_json(HISTORY, {}), {}, []
+    running = running_ids()
+    for path in glob.glob(os.path.join(TRANSCRIPTS, "*", "*.jsonl")):
+        session_id = os.path.basename(path)[:-len(".jsonl")]
+        if session_id in running:
+            continue
+        try:
+            st = os.stat(path)
+            hit = old.get(path)
+            if not hit or hit["stamp"] != [st.st_mtime, st.st_size]:
+                hit = {"stamp": [st.st_mtime, st.st_size], "info": read_transcript(path)}
+        except OSError:
+            continue
+        new[path] = hit
+        if hit["info"]:
+            out.append(dict(hit["info"], session_id=session_id, used=int(st.st_mtime)))
+    if new != old:
+        save_json(HISTORY, new)
+    out.sort(key=lambda s: -s["used"])
     return out
 
 
@@ -285,7 +355,13 @@ def build_model():
         if k not in live_ids:
             del letters[k]
     save_json(STATE, state)
-    return {"ts": int(time.time()), "projects": list(nodes.values()), "unsorted": unsorted, "detached": detached,
+    closed = closed_sessions()
+    for c in closed:
+        pin = pins.get(c["session_id"])
+        home = by_code.get(pin.get("project")) if pin else None
+        home = home or project_for_path(projects, c["path"])
+        c["code"] = home["code"] if home else None
+    return {"closed": closed, "ts": int(time.time()), "projects": list(nodes.values()), "unsorted": unsorted, "detached": detached,
             "popups": popups}
 
 
@@ -321,6 +397,41 @@ def cmd_jump(pane_id):
     subprocess.run([WEZ, "cli", "activate-pane", "--pane-id", str(pane["pane_id"])], capture_output=True, timeout=10)
     print(json.dumps({"ok": True, "via": via, "window_id": pane["window_id"]}))
     return 0
+
+
+def window_for(model, closed):
+    """The window holding the most sessions of this project (or of this folder, if it has no project)."""
+    if closed["code"]:
+        node = next(p for p in model["projects"] if p["code"] == closed["code"])
+        live = [x["session"] for x in node["managers"] + node["work"] if x["session"]]
+    else:
+        live = [x["session"] for x in model["unsorted"] if x["session"]["path"] == closed["path"]]
+    windows = [s["window_id"] for s in live if s["kind"] == "claude"]
+    return max(sorted(set(windows)), key=windows.count) if windows else None
+
+
+def cmd_resume(session_id):
+    model = build_model()
+    closed = next((c for c in model["closed"] if c["session_id"] == session_id), None)
+    error = None
+    if closed is None:
+        error = "that session is already running, or its transcript is gone"
+    elif not os.path.isdir(closed["path"]):
+        error = "its folder is gone: %s" % closed["path"]
+    if error:
+        print(json.dumps({"ok": False, "error": error}))
+        return 1
+    window = window_for(model, closed)
+    where = ["--new-window"] if window is None else ["--window-id", str(window)]
+    # A login shell for your PATH, and a shell left behind when Claude exits, like a tab you opened yourself.
+    r = subprocess.run([WEZ, "cli", "spawn"] + where + [
+        "--cwd", closed["path"], "--",
+        "/bin/zsh", "-lic", 'claude --resume "$1"; exec /bin/zsh -il', "deck", session_id,
+    ], capture_output=True, text=True, timeout=10)
+    if r.returncode != 0:
+        print(json.dumps({"ok": False, "error": r.stderr.strip() or "wezterm cli spawn failed"}))
+        return 1
+    return cmd_jump(r.stdout.strip())
 
 
 def cmd_rename(old, new):
@@ -368,6 +479,8 @@ def main(argv):
             return 0
         if len(argv) >= 3 and argv[1] == "jump":
             return cmd_jump(argv[2])
+        if len(argv) >= 3 and argv[1] == "resume":
+            return cmd_resume(argv[2])
         if len(argv) >= 4 and argv[1] == "rename":
             return cmd_rename(argv[2], argv[3])
         if len(argv) >= 4 and argv[1] == "assign":
